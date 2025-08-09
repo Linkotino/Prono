@@ -1,0 +1,176 @@
+import axios from 'axios'
+
+const API_KEY = process.env.API_SPORTS_KEY
+const API_HOST = process.env.API_SPORTS_HOST || 'v3.football.api-sports.io'
+
+function expectedScore(eloA, eloB) { return 1 / (1 + Math.pow(10, (eloB - eloA) / 400)); }
+function factorial(n){ if(n===0) return 1; let r=1; for(let i=1;i<=n;i++) r*=i; return r; }
+function poisson(k, lambda){ return (Math.exp(-lambda) * Math.pow(lambda, k)) / factorial(k); }
+function scoreProbabilities(lambdaHome, lambdaAway, maxGoals=5){ const table=[]; for(let i=0;i<=maxGoals;i++){ table[i]=[]; for(let j=0;j<=maxGoals;j++){ table[i][j]=poisson(i, lambdaHome)*poisson(j, lambdaAway); } } return table; }
+function hashString(s){ let h=0; for(let i=0;i<s.length;i++) h=(h<<5)-h + s.charCodeAt(i); return Math.abs(h); }
+function initialEloForTeam(teamName){ return 1500 + (hashString(teamName) % 200) - 100; }
+function predictMatch(homeElo, awayElo, homeAdvantage=50){ 
+  const adjHome = homeElo + homeAdvantage; 
+  const pHomeWinElo = expectedScore(adjHome, awayElo); 
+  const diff = adjHome - awayElo; 
+  const baseHome = 1.4; 
+  const baseAway = 1.0; 
+  const lambdaHome = Math.max(0.2, baseHome + diff / 400); 
+  const lambdaAway = Math.max(0.1, baseAway - diff / 600); 
+  const table = scoreProbabilities(lambdaHome, lambdaAway, 5); 
+  let pHome=0,pAway=0,pDraw=0,bestProb=0,bestScore='0-0'; 
+  for(let i=0;i<table.length;i++){ 
+    for(let j=0;j<table[i].length;j++){ 
+      const prob = table[i][j]; 
+      if(i>j) pHome+=prob; else if(i<j) pAway+=prob; else pDraw+=prob; 
+      if(prob>bestProb){ bestProb=prob; bestScore=`${i}-${j}` } 
+    } 
+  } 
+  const weightElo=0.55, weightPois=0.45; 
+  const combinedHome = weightElo*pHomeWinElo + weightPois*pHome; 
+  const combinedAway = weightElo*(1-pHomeWinElo) + weightPois*pAway; 
+  const combinedDraw = 1 - (combinedHome + combinedAway); 
+  const sum = combinedHome + combinedDraw + combinedAway; 
+  return { probabilities: { home: combinedHome/sum, draw: combinedDraw/sum, away: combinedAway/sum }, mostLikelyScore: bestScore, lambdaHome, lambdaAway }; 
+}
+
+export default async function handler(req, res) {
+  if (!API_KEY) {
+    return res.status(500).json({ error: 'API_SPORTS_KEY non impostata nelle env' })
+  }
+  const date = req.query.date || req.body?.date
+  if (!date) return res.status(400).json({ error: 'Missing date param (YYYY-MM-DD)' })
+  try {
+    // fetch fixtures
+    const fixturesUrl = `https://${API_HOST}/fixtures`
+    const fixturesResp = await axios.get(fixturesUrl, { params: { date }, headers: { 'x-apisports-key': API_KEY } })
+    const list = (fixturesResp.data.response || []).map(f => ({
+      id: f.fixture.id,
+      date: f.fixture.date,
+      league: f.league?.name,
+      home: { id: f.teams.home.id, name: f.teams.home.name },
+      away: { id: f.teams.away.id, name: f.teams.away.name }
+    }))
+
+    // try to fetch odds in batch (depends on API plan). We'll attempt an odds endpoint per fixture
+    const enriched = []
+    for (const f of list) {
+      let odds = null
+      try {
+        const oddsUrl = `https://${API_HOST}/odds`
+        const oddsResp = await axios.get(oddsUrl, { params: { fixture: f.id }, headers: { 'x-apisports-key': API_KEY } })
+        const oddsData = oddsResp.data.response || []
+        if (oddsData.length > 0) {
+          for (const o of oddsData) {
+            if (o.bookmakers) {
+              for (const bm of o.bookmakers) {
+                if (bm.markets) {
+                  const m1x2 = bm.markets.find(mt => mt.key === '1x2' || mt.key === 'h2h' || mt.key === 'h2h_3way' || mt.key === 'h2h' )
+                  if (m1x2 && m1x2.outcomes) {
+                    odds = m1x2.outcomes.reduce((acc, cur) => { acc[cur.name.toLowerCase()] = cur.price; return acc }, {})
+                    break
+                  }
+                }
+              }
+            }
+            if (odds) break
+          }
+        }
+      } catch (e) {
+        // ignore odds errors per fixture
+      }
+
+      const homeElo = initialEloForTeam(f.home.name)
+      const awayElo = initialEloForTeam(f.away.name)
+      const modelPred = predictMatch(homeElo, awayElo)
+
+      let combined = modelPred.probabilities
+      if (odds && (odds['1'] || odds['home'] || odds['home win'] || odds['home win'.toLowerCase()])) {
+        const oHome = odds['1'] || odds['home'] || odds['home win'] || odds['home win'.toLowerCase()];
+        const oDraw = odds['x'] || odds['draw'] || odds['draw'.toLowerCase()];
+        const oAway = odds['2'] || odds['away'] || odds['away win'] || odds['away win'.toLowerCase()];
+
+        if (oHome && oAway) {
+          const implied = {}
+          implied.home = 1 / parseFloat(oHome)
+          implied.draw = oDraw ? 1 / parseFloat(oDraw) : Math.max(0, 1 - implied.home - (1/parseFloat(oAway)))
+          implied.away = 1 / parseFloat(oAway)
+          const s = implied.home + implied.draw + implied.away
+          implied.home /= s; implied.draw /= s; implied.away /= s;
+
+          const wModel = 0.4, wOdds = 0.6
+          combined = {
+            home: wModel * modelPred.probabilities.home + wOdds * implied.home,
+            draw: wModel * modelPred.probabilities.draw + wOdds * implied.draw,
+            away: wModel * modelPred.probabilities.away + wOdds * implied.away
+          }
+          const sumC = combined.home + combined.draw + combined.away
+          combined.home /= sumC; combined.draw /= sumC; combined.away /= sumC
+        }
+      }
+
+      enriched.push({
+        ...f,
+        odds,
+        modelPredictions: modelPred,
+        probabilities: combined
+      })
+    }
+
+    return res.json({ fixtures: enriched })
+  } catch (e) {
+    console.error(e?.response?.data || e.message || e)
+    return res.status(500).json({ error: e.message || 'errore fetch' })
+  }
+}
+export default async function handler(req, res) {
+  const botToken = process.env.TELEGRAM_BOT_TOKEN;
+  const chatId = process.env.TELEGRAM_CHAT_ID;
+  const date = new Date().toISOString().split("T")[0];
+
+  const apiUrl = `${process.env.DEPLOYED_APP_URL}/api/fixtures?date=${date}`;
+  const resp = await fetch(apiUrl);
+  const pronosticiData = await resp.json();
+
+  let message = `📅 Pronostici del ${date}\n\n`;
+  pronosticiData.fixtures.forEach(p => {
+    message += `⚽ ${p.home.name} vs ${p.away.name}\n` +
+               `Probabilità: Casa ${ (p.probabilities.home*100).toFixed(1)}% - Pareggio ${(p.probabilities.draw*100).toFixed(1)}% - Trasferta ${(p.probabilities.away*100).toFixed(1)}%\n` +
+               `Pronostico: ${p.modelPredictions.mostLikelyScore}\n\n`;
+  });
+
+  await fetch(`https://api.telegram.org/bot${botToken}/sendMessage`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ chat_id: chatId, text: message })
+  });
+
+  res.status(200).json({ status: "Messaggio Telegram inviato" });
+}
+name: Daily Pronostici Fetch
+
+on:
+  schedule:
+    - cron: '0 8 * * *'  # ogni giorno alle 08:00 UTC
+  workflow_dispatch:
+
+jobs:
+  fetch-and-send:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v3
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '18'
+
+      - name: Install deps
+        run: npm ci
+
+      - name: Fetch pronostici e invia su Telegram
+        env:
+          DEPLOYED_APP_URL: ${{ secrets.DEPLOYED_APP_URL }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: curl -X GET "$DEPLOYED_APP_URL/api/send-telegram"
